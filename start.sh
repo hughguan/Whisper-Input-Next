@@ -34,8 +34,8 @@ if [ ! -d ".venv" ]; then
   echo "✅ 虚拟环境创建完成"
 fi
 
-# 检查依赖是否已安装
-if [ ! -f ".venv/pyvenv.cfg" ] || [ ! -f "venv/lib/python*/site-packages/openai" ]; then
+# 检查依赖是否已安装（修复原脚本错误的检测路径，避免每次启动都重装）
+if ! .venv/bin/python -c "import openai" >/dev/null 2>&1; then
   echo "📦 安装项目依赖..."
   source .venv/bin/activate
   pip install -r requirements.txt

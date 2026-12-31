@@ -20,6 +20,20 @@ class KeyboardManager:
         self.last_key_time = 0  # 防止重复触发
         self.KEY_DEBOUNCE_TIME = 0.3  # 按键防抖时间（秒）
         self._original_clipboard = None  # 保存原始剪贴板内容
+
+        # 单独轻点「右 Command」键切换录音（省手、零冲突）
+        # 可通过 .env 的 TAP_TOGGLE_KEY 覆盖，如 TAP_TOGGLE_KEY=alt_r
+        # 支持的键：cmd_r（右⌘）| alt_r（右Option）| ctrl_r（右Ctrl）|
+        #           shift_r（右Shift）| f13 | f14 | f15 | f16 | f17 | f18 | f19
+        _tap_key_name = os.getenv("TAP_TOGGLE_KEY", "cmd_r").strip()
+        try:
+            self.tap_toggle_key = getattr(Key, _tap_key_name)
+            logger.info(f"单点切换录音键: {_tap_key_name}")
+        except AttributeError:
+            logger.warning(f"无效的 TAP_TOGGLE_KEY='{_tap_key_name}'，回退到 cmd_r")
+            self.tap_toggle_key = Key.cmd_r
+        self._tap_key_down = False   # 触发键当前是否按下
+        self._tap_combo = False      # 触发键按住期间是否还按了别的键（是则视为组合键，不触发单点）
         
         
         # 回调函数
@@ -304,18 +318,28 @@ class KeyboardManager:
             return
 
         self.last_key_time = current_time
-        
-        if not self.is_recording:
-            # 开始录音
-            if self.state.can_start_recording:
-                self.is_recording = True
-                self.state = InputState.RECORDING
-                logger.info("🎤 开始录音（OpenAI GPT-4o transcribe 模式）")
-        else:
-            # 停止录音
+
+        try:
+            if not self.is_recording:
+                # 开始录音
+                if self.state.can_start_recording:
+                    self.is_recording = True
+                    self.state = InputState.RECORDING
+                    logger.info("🎤 开始录音（OpenAI GPT-4o transcribe 模式）")
+            else:
+                # 停止录音
+                self.is_recording = False
+                self.state = InputState.PROCESSING
+                logger.info("⏹️ 停止录音（OpenAI GPT-4o transcribe 模式）")
+        except Exception as exc:  # noqa: BLE001
+            # 关键：不要让异常冒泡到 pynput 回调，否则 keyboard-listener 线程会直接死掉，
+            # 之后所有快捷键都失效（需重启服务才能恢复）。
             self.is_recording = False
-            self.state = InputState.PROCESSING
-            logger.info("⏹️ 停止录音（OpenAI GPT-4o transcribe 模式）")
+            try:
+                self._state = InputState.IDLE
+            except Exception:
+                pass
+            logger.error(f"切换录音状态失败（已恢复空闲态）: {exc}", exc_info=True)
     
     def toggle_kimi_recording(self):
         """切换本地 Whisper 录音状态"""
@@ -326,22 +350,38 @@ class KeyboardManager:
             return
 
         self.last_key_time = current_time
-        
-        if not self.is_recording:
-            # 开始录音
-            if self.state.can_start_recording:
-                self.is_recording = True
-                self.state = InputState.RECORDING_KIMI
-                logger.info("🎤 开始录音（本地 Whisper 模式）")
-        else:
-            # 停止录音
+        try:
+            if not self.is_recording:
+                # 开始录音
+                if self.state.can_start_recording:
+                    self.is_recording = True
+                    self.state = InputState.RECORDING_KIMI
+                    logger.info("🎤 开始录音（本地 Whisper 模式）")
+            else:
+                # 停止录音
+                self.is_recording = False
+                self.state = InputState.PROCESSING_KIMI
+                logger.info("⏹️ 停止录音（本地 Whisper 模式）")
+        except Exception as exc:  # noqa: BLE001
+            # 同上：不能把异常拋给 pynput，否则键盘监听线程会死
             self.is_recording = False
-            self.state = InputState.PROCESSING_KIMI
-            logger.info("⏹️ 停止录音（本地 Whisper 模式）")
+            try:
+                self._state = InputState.IDLE
+            except Exception:
+                pass
+            logger.error(f"切换本地录音状态失败（已恢复空闲态）: {exc}", exc_info=True)
 
     def on_press(self, key):
         """按键按下时的回调"""
         try:
+            # 单独轻点「右 Command」键切换录音的检测
+            if key == self.tap_toggle_key:
+                self._tap_key_down = True
+                self._tap_combo = False
+            elif self._tap_key_down:
+                # 触发键按住期间又按了别的键 → 视为组合键，不触发单点
+                self._tap_combo = True
+
             # 检查转录按钮（字符键或特殊键）
             is_transcription_key = False
             if isinstance(self.transcriptions_button, str):
@@ -381,10 +421,21 @@ class KeyboardManager:
                     self.toggle_kimi_recording()
         except AttributeError:
             pass
+        except Exception as exc:  # noqa: BLE001
+            # 绝不让异常穿出 pynput 回调（否则监听线程会终止）
+            logger.error(f"on_press 处理异常: {exc}", exc_info=True)
 
     def on_release(self, key):
         """按键释放时的回调"""
         try:
+            # 单独轻点「右 Command」键释放：期间未按其他键则切换录音
+            if key == self.tap_toggle_key:
+                was_solo_tap = self._tap_key_down and not self._tap_combo
+                self._tap_key_down = False
+                self._tap_combo = False
+                if was_solo_tap:
+                    self.toggle_recording()
+
             # 检查转录按钮（字符键或特殊键）
             is_transcription_key = False
             if isinstance(self.transcriptions_button, str):
@@ -413,6 +464,8 @@ class KeyboardManager:
 
         except AttributeError:
             pass
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"on_release 处理异常: {exc}", exc_info=True)
     
     def start_listening(self):
         """开始监听键盘事件"""

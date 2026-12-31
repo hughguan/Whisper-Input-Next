@@ -1,4 +1,5 @@
 import io
+import os
 import asyncio
 import sounddevice as sd
 import numpy as np
@@ -18,10 +19,31 @@ ALLOWED_DEVICE_KEYWORDS = [
     "external microphone",    # 外接麦克风/耳机
     "macbook pro microphone", # 内置麦克风
     "airpods",                # AirPods 蓝牙耳机
+    # Fallback: match any device whose name contains these common mic indicators
+    "microphone",
+    "mic",
+    "headset",
+    "headphone",
+    "audio",
+    "plantronics",
+    "blackwire",
+    "logitech",
+    "corsair",
+    "razer",
+    "steelseries",
+    # Ultimate fallback: "input" catches most input devices not matched above
+    "input",
 ]
 
 
 class AudioRecorder:
+    # 自动修复相关
+    _AUTO_FIX_COOLDOWN = 30.0      # 两次自动修复最小间隔（秒）
+    _AUTO_FIX_SCRIPT = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+        "bin", "fix-bt-mic.sh",
+    )
+
     def __init__(self):
         self.recording = False
         self.audio_queue = queue.Queue()
@@ -39,6 +61,9 @@ class AudioRecorder:
         self._recording_lock = threading.RLock()
         self._device_error_detected = False  # 标记是否检测到设备错误
         self._last_used_device = None  # 上次录音使用的设备（用于判断是否切换）
+        self._device_retry_timer = None  # 设备重试定时器
+        self._last_auto_fix_ts = 0.0   # 上次自动修复时间
+        self.last_input_hint = ""      # 最近一次设备错误的用户指引
         self._check_audio_devices()
         # logger.info(f"初始化完成，临时文件目录: {self.temp_dir}")
         logger.info(f"初始化完成，最大录音时长: {self.max_record_duration/60:.1f}分钟")
@@ -57,6 +82,16 @@ class AudioRecorder:
     def _capture_audio_chunk(self, indata, *, stream_to_queue: bool):
         chunk = indata.copy()
         self._recorded_chunks.append(chunk)
+        # 实时音量 → 指示器（只算一个 RMS，异常一律忽略，绝不影响录音）
+        level_cb = getattr(self, "level_callback", None)
+        if level_cb is not None:
+            try:
+                x = chunk.astype(np.float32)
+                if chunk.dtype.kind in 'iu':
+                    x /= float(np.iinfo(chunk.dtype).max)
+                level_cb(float(np.sqrt(np.mean(x * x))))
+            except Exception:
+                pass
         if stream_to_queue:
             self.audio_queue.put(chunk)
 
@@ -77,9 +112,12 @@ class AudioRecorder:
         audio = np.concatenate(self._recorded_chunks)
         logger.info(f"音频数据长度: {len(audio)} 采样点")
 
+        # 返回 WAV 格式（用于存档）+ 附加原始 PCM 数据（用于转录，跳过 WAV 编解码）
         audio_buffer = io.BytesIO()
         sf.write(audio_buffer, audio, self.sample_rate, format='WAV')
         audio_buffer.seek(0)
+        audio_buffer._pcm = audio               # 原始 float32 PCM
+        audio_buffer._sr  = self.sample_rate    # 原始采样率
         self._reset_recorded_audio()
         return audio_buffer
 
@@ -173,29 +211,67 @@ class AudioRecorder:
     def _check_audio_devices(self):
         """检查音频设备状态，使用白名单选择最佳设备"""
         try:
+            # 刷新设备列表
+            sd._terminate()
+            sd._initialize()
+
             # 使用白名单选择最佳设备
             device_idx, best_device = self._get_best_input_device()
 
             if best_device is not None:
                 self.current_device = best_device['name']
                 self.sample_rate = int(best_device['default_samplerate'])
+                logger.info("\n=== 当前音频设备信息 ===")
+                logger.info(f"选择的输入设备: {self.current_device}")
+                logger.info(f"支持的采样率: {self.sample_rate}Hz")
+                logger.info("========================\n")
+                self._list_audio_devices()
             else:
-                # 没有白名单设备，使用系统默认
-                default_input = sd.query_devices(kind='input')
-                self.current_device = default_input['name']
-                self.sample_rate = int(default_input['default_samplerate'])
-
-            logger.info("\n=== 当前音频设备信息 ===")
-            logger.info(f"选择的输入设备: {self.current_device}")
-            logger.info(f"支持的采样率: {self.sample_rate}Hz")
-            logger.info("========================\n")
-
-            # 列出所有可用设备
-            self._list_audio_devices()
-
+                # 尝试使用系统默认输入设备
+                try:
+                    default_input = sd.query_devices(kind='input')
+                    self.current_device = default_input['name']
+                    self.sample_rate = int(default_input['default_samplerate'])
+                    logger.info("\n=== 当前音频设备信息 ===")
+                    logger.info(f"选择的输入设备: {self.current_device}")
+                    logger.info(f"支持的采样率: {self.sample_rate}Hz")
+                    logger.info("========================\n")
+                    self._list_audio_devices()
+                except Exception:
+                    logger.warning("未检测到可用的音频输入设备。请连接麦克风后重试。")
+                    logger.warning("服务将继续运行，每30秒重试检测设备...")
+                    self.current_device = None
+                    self.sample_rate = 16000
+                    # 30秒后重试检测设备
+                    self._schedule_device_retry()
         except Exception as e:
             logger.error(f"检查音频设备时出错: {e}")
-            raise RuntimeError("无法访问音频设备，请检查系统权限设置")
+            logger.warning("未检测到可用的音频输入设备。请连接麦克风后重试。")
+            self.current_device = None
+            # 30秒后重试检测设备
+            self._schedule_device_retry()
+
+    def _schedule_device_retry(self):
+        """30 秒后重试检测音频设备；若仍无设备则尝试自动修复蓝牙麦克风"""
+        def _retry():
+            logger.info("正在重试检测音频设备...")
+            self._check_audio_devices()
+
+            # 仍无设备 → 主动尝试自动修复（断连重连蓝牙以激活 HFP 麦克风）
+            if self.current_device is None:
+                if self._try_auto_fix_mic("重试后仍无输入设备"):
+                    # 取消 _check_audio_devices 刚排的下一次重试，立即重新检测
+                    t = self._device_retry_timer
+                    if t is not None:
+                        try:
+                            t.cancel()
+                        except Exception:
+                            pass
+                    self._check_audio_devices()
+        timer = threading.Timer(30.0, _retry)
+        timer.daemon = True
+        timer.start()
+        self._device_retry_timer = timer
     
     def _check_device_changed(self):
         """检查默认音频设备是否发生变化"""
@@ -220,22 +296,63 @@ class AudioRecorder:
             tuple: (device_index, device_info) 或 (None, None) 如果没有可用设备
         """
         try:
-            # 刷新设备列表（检测新插入的设备）
-            sd._terminate()
-            sd._initialize()
+            devices = []
+            input_devices = []
 
-            devices = sd.query_devices()
-            input_devices = [(i, d) for i, d in enumerate(devices) if d['max_input_channels'] > 0]
+            # 蓝牙耳机断开/重连后，PortAudio 可能持有陈旧设备表。
+            # 最多尝试 3 轮（每轮强制重启 PortAudio 子系），仍无输入设备才放弃。
+            for attempt in range(3):
+                sd._terminate()
+                sd._initialize()
+                devices = sd.query_devices()
+                input_devices = [(i, d) for i, d in enumerate(devices) if d['max_input_channels'] > 0]
+                if input_devices:
+                    break
+                logger.warning(f"未检测到音频输入设备（第 {attempt + 1}/3 次），0.6s 后重试 ...")
+                time.sleep(0.6)
 
-            # 按优先级从高到低匹配白名单设备
+            if not input_devices:
+                logger.error(
+                    "仍然没有音频输入设备。若使用蓝牙耳机，请执行：\n"
+                    "  bash bin/fix-bt-mic.sh\n"
+                    "（蓝牙耳机默认走 A2DP 仅输出，需要重新协商 HFP 才能出麦克风）"
+                )
+                return None, None
+
+            # ⓪ 若 .env 指定了 WHISPER_INPUT_DEVICE，优先锁定该设备（按名称子串匹配）
+            pinned = os.getenv("WHISPER_INPUT_DEVICE", "").strip()
+            if pinned:
+                for idx, device in input_devices:
+                    if pinned.lower() in device['name'].lower():
+                        logger.info(f"使用指定输入设备 (WHISPER_INPUT_DEVICE={pinned}): {device['name']}")
+                        return idx, device
+                logger.warning(f"WHISPER_INPUT_DEVICE='{pinned}' 未匹配到设备，回退到系统默认")
+
+            # ① 优先使用系统默认输入设备（用户可在系统设置里自由切换耳机）
+            try:
+                default_in = sd.query_devices(kind='input')
+                default_name = default_in['name']
+                for idx, device in input_devices:
+                    if device['name'] == default_name:
+                        logger.info(f"使用系统默认输入设备: {default_name}")
+                        return idx, device
+            except Exception as e:
+                logger.debug(f"获取系统默认输入设备失败: {e}")
+
+            # ② 按优先级从高到低匹配白名单设备
             for keyword in ALLOWED_DEVICE_KEYWORDS:
                 for idx, device in input_devices:
                     if keyword.lower() in device['name'].lower():
                         logger.debug(f"找到匹配设备: {device['name']} (优先级关键字: {keyword})")
                         return idx, device
 
-            # 没有找到白名单设备
-            logger.warning("没有找到白名单中的可用设备")
+            # ③ 没有找到白名单设备 — 使用第一个可用输入设备作为降级
+            if input_devices:
+                idx, device = input_devices[0]
+                logger.warning(f"白名单未匹配，使用第一个可用输入设备: {device['name']}")
+                return idx, device
+
+            logger.warning("没有找到任何可用的音频输入设备")
             return None, None
         except Exception as e:
             logger.error(f"选择最佳设备时出错: {e}")
@@ -306,6 +423,145 @@ class AudioRecorder:
             # 通知失败不影响主流程，只记录日志
             logger.debug(f"发送系统通知失败: {e}")
 
+    # ------------------------------------------------------------------
+    # 蓝牙 / 诊断辅助
+    # ------------------------------------------------------------------
+    _BT_KEYS = (
+        "headset", "headphone", "wh-", "airpods", "buds",
+        "sony", "bose", "jbl", "beats", "soundcore", "edifier",
+    )
+
+    @staticmethod
+    def _blueutil_path():
+        """定位 blueutil（launchd 下 PATH 只有 /usr/bin:/bin，不包含 Homebrew）"""
+        import shutil
+        for cand in (
+            os.getenv("BLUEUTIL"),
+            shutil.which("blueutil"),
+            "/opt/homebrew/bin/blueutil",
+            "/usr/local/bin/blueutil",
+        ):
+            if cand and os.path.exists(cand):
+                return cand
+        return None
+
+    def is_bluetooth_input(self) -> bool:
+        """当前选中的输入设备是否是蓝牙耳机（用于决定是否延迟开始提示音）。"""
+        name = (self.current_device or "").lower()
+        if not name:
+            return False
+        if "bluetooth" in name or "airpods" in name:
+            return True
+        return any(k in name for k in self._BT_KEYS)
+
+    def _bt_headsets(self):
+        """返回 (已连接耳机名列表, 已配对耳机名列表)"""
+        blueutil = self._blueutil_path()
+        if not blueutil:
+            logger.debug("blueutil 未安装，跳过蓝牙耳机检测")
+            return [], []
+
+        def _query(args):
+            try:
+                out = subprocess.run(
+                    [blueutil] + args, capture_output=True, text=True, timeout=5
+                ).stdout or ""
+            except Exception:
+                return []
+            names = []
+            for line in out.splitlines():
+                if 'name: "' not in line:
+                    continue
+                n = line.split('name: "')[1].split('"')[0]
+                if any(k in n.lower() for k in self._BT_KEYS):
+                    names.append(n)
+            return names
+
+        return _query(["--connected"]), _query(["--paired"])
+
+    def _diagnose_no_input(self) -> str:
+        """无输入设备时，给出「下一步该怎么做」的指引"""
+        conn, paired = self._bt_headsets()
+        if conn:
+            return (
+                f"蓝牙耳机「{conn[0]}」已连接，但麦克风未激活（HFP）。\n"
+                "→ 请打开 系统设置 → 声音 → 输入，选中该耳机；\n"
+                "→ 或运行 fix-bt-mic，然后重新按 Ctrl+F 重试"
+            )
+        if paired:
+            return (
+                f"蓝牙耳机「{paired[0]}」已配对但未连接。\n"
+                "→ 请在菜单栏蓝牙菜单中连接它（或运行 fix-bt-mic），再按 Ctrl+F 重试"
+            )
+        return (
+            "未检测到任何麦克风。\n"
+            "→ 请接入 USB 麦克风，或在 系统设置 → 蓝牙 连接耳机；\n"
+            "→ 就绪后再次按 Ctrl+F 即可重试（无需重启服务）"
+        )
+
+    def _try_auto_fix_mic(self, reason: str = "无输入设备") -> bool:
+        """无可用输入设备时，自动重连蓝牙耳机以激活麦克风（HFP）。
+
+        蓝牙耳机默认走 A2DP（仅输出），断连重连可重新协商出 HFP 麦克风。
+        带冷却时间，避免反复断连；不重启服务（只修设备）。
+
+        Returns:
+            bool: 是否成功（已重新检测到输入设备）
+        """
+        now = time.time()
+        if now - self._last_auto_fix_ts < self._AUTO_FIX_COOLDOWN:
+            logger.debug(f"自动修复冷却中（{now - self._last_auto_fix_ts:.0f}s），跳过")
+            return False
+
+        # 没有蓝牙耳机 → 自动修复毫无意义，直接给指引（省掉 45s 空转）
+        conn, paired = self._bt_headsets()
+        if not conn and not paired:
+            logger.warning("未发现任何蓝牙耳机（已连接/已配对都没有），跳过自动修复")
+            return False
+
+        script = self._AUTO_FIX_SCRIPT
+        if not os.path.exists(script):
+            logger.warning(f"自动修复脚本不存在: {script}")
+            return False
+
+        self._last_auto_fix_ts = now
+        logger.warning(f"⚙️  {reason}，尝试自动修复蓝牙麦克风...")
+        self._send_notification(
+            title="正在修复麦克风",
+            message="重连蓝牙耳机（约 10 秒），请稍候",
+            subtitle="自动修复",
+        )
+
+        try:
+            proc = subprocess.run(
+                ["/bin/bash", script, "--no-restart", "--quiet"],
+                capture_output=True, text=True, timeout=45,
+            )
+            out = (proc.stdout or "") + (proc.stderr or "")
+            if out.strip():
+                for line in out.strip().splitlines()[-5:]:
+                    logger.info(f"[auto-fix] {line}")
+            if proc.returncode != 0:
+                logger.warning(f"自动修复脚本退出码 {proc.returncode}")
+        except subprocess.TimeoutExpired:
+            logger.warning("自动修复超时（45s）")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"自动修复执行失败: {exc}")
+
+        # 重新检测设备
+        _, dev = self._get_best_input_device()
+        if dev is not None:
+            logger.info(f"✅ 自动修复成功，输入设备: {dev['name']}")
+            self._send_notification(
+                title="麦克风已恢复",
+                message=f"设备: {dev['name']}",
+                subtitle="自动修复成功",
+            )
+            return True
+
+        logger.error("❌ 自动修复后仍无输入设备")
+        return False
+
     def start_recording(self):
         """开始录音"""
         if not self.recording:
@@ -314,13 +570,21 @@ class AudioRecorder:
                 device_idx, best_device = self._get_best_input_device()
 
                 if best_device is None:
-                    # 没有可用的白名单设备
+                    # 没有可用设备 → 自动尝试修复蓝牙麦克风，然后再试一次
+                    if self._try_auto_fix_mic("没有可用的音频输入设备"):
+                        device_idx, best_device = self._get_best_input_device()
+
+                if best_device is None:
+                    # 仍无可用设备 → 给出具体诊断与下一步指引
+                    hint = self._diagnose_no_input()
+                    self.last_input_hint = hint
+                    logger.error("❌ 无法开始录音。\n" + hint)
                     self._send_notification(
-                        title="无可用音频设备",
-                        message="请连接麦克风",
-                        subtitle="录音失败"
+                        title="无可用麦克风",
+                        message=hint.splitlines()[0],
+                        subtitle="录音失败（按 Ctrl+F 可重试）",
                     )
-                    raise RuntimeError("没有可用的音频输入设备")
+                    raise RuntimeError(hint)
 
                 # 检查设备是否切换
                 new_device_name = best_device['name']
@@ -337,20 +601,7 @@ class AudioRecorder:
                 logger.info("开始录音...")
                 self._start_capture_session(clear_queue=True)
 
-                # 只有在设备切换或第一次录音时才发送通知
-                if device_switched or first_recording:
-                    if device_switched:
-                        self._send_notification(
-                            title="音频设备已切换",
-                            message=f"使用: {self.current_device}",
-                            subtitle=""
-                        )
-                    else:
-                        self._send_notification(
-                            title="开始录音",
-                            message=f"使用: {self.current_device}",
-                            subtitle=""
-                        )
+                # 不再弹出“开始录音 / 设备已切换”通知（仅保留错误/断开提醒）
 
                 def audio_callback(indata, frames, time, status):
                     if status:
@@ -384,14 +635,44 @@ class AudioRecorder:
                 error_msg = str(e)
                 logger.error(f"启动录音失败: {error_msg}")
 
-                # 发送系统通知
+                # 设备存在但打不开流（蓝牙丢失/HFP 掉线）→ 尝试自动修复后重试一次
+                if self._try_auto_fix_mic(f"打开音频流失败: {error_msg}"):
+                    try:
+                        device_idx, best_device = self._get_best_input_device()
+                        if best_device is not None:
+                            self.current_device = best_device["name"]
+                            self.sample_rate = int(best_device["default_samplerate"])
+                            self._last_used_device = self.current_device
+                            self._start_capture_session(clear_queue=True)
+
+                            def _cb(indata, frames, t, status):
+                                if status and self.recording:
+                                    logger.warning(f"音频录制状态: {status}")
+                                if self.recording:
+                                    self._capture_audio_chunk(indata, stream_to_queue=False)
+
+                            self.stream = sd.InputStream(
+                                channels=1, samplerate=self.sample_rate,
+                                callback=_cb, device=device_idx, latency="low",
+                            )
+                            self.stream.start()
+                            logger.info(f"✅ 自动修复后录音已启动 (设备: {self.current_device})")
+
+                            self.auto_stop_timer = threading.Timer(
+                                self.max_record_duration, self._auto_stop_recording)
+                            self.auto_stop_timer.start()
+                            return   # 修复成功，本次 start_recording 结束
+                    except Exception as retry_exc:  # noqa: BLE001
+                        logger.error(f"自动修复后仍无法录音: {retry_exc}")
+
+                # 通知（带诊断指引）。日志已在上面打过，这里不重复刷屏。
+                hint = self._diagnose_no_input() if not self.current_device else str(error_msg)
+                self.last_input_hint = hint
                 self._send_notification(
                     title="⚠️ 音频设备错误",
-                    message="麦克风可能已断开，请检查设备连接",
-                    subtitle="录音启动失败"
+                    message=hint.splitlines()[0],
+                    subtitle="录音启动失败（按 Ctrl+F 可重试）",
                 )
-
-                raise
     
     def stop_recording(self, abort=False):
         """停止录音并返回音频数据
@@ -535,20 +816,7 @@ class AudioRecorder:
             logger.info("开始流式录音...")
             self._start_capture_session(clear_queue=True)
 
-            # 只有在设备切换或第一次录音时才发送通知
-            if device_switched or first_recording:
-                if device_switched:
-                    self._send_notification(
-                        title="音频设备已切换",
-                        message=f"使用: {self.current_device}",
-                        subtitle=""
-                    )
-                else:
-                    self._send_notification(
-                        title="开始流式录音",
-                        message=f"使用: {self.current_device}",
-                        subtitle=""
-                    )
+            # 不再弹出“开始流式录音 / 设备已切换”通知（仅保留错误/断开提醒）
 
             def audio_callback(indata, frames, time, status):
                 if status:

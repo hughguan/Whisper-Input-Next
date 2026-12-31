@@ -1,6 +1,7 @@
 import io
 import os
 import queue
+import subprocess
 import sys
 import threading
 import asyncio
@@ -19,14 +20,118 @@ from src.transcription.whisper import WhisperProcessor
 from src.utils.logger import logger
 from src.transcription.senseVoiceSmall import SenseVoiceSmallProcessor
 from src.transcription.local_whisper import LocalWhisperProcessor
+
+
+def make_local_processor():
+    """根据 LOCAL_ASR_BACKEND 创建本地 ASR 处理器
+
+    whisper（默认）| qwen3 | hybrid
+    """
+    backend = (os.getenv("LOCAL_ASR_BACKEND") or "whisper").strip().lower()
+    if backend in ("qwen3", "qwen", "qwen3-asr"):
+        from src.transcription.local_qwen3 import LocalQwen3Processor
+        logger.info("本地 ASR 后端: Qwen3-ASR")
+        return LocalQwen3Processor()
+    if backend in ("hybrid", "hybrid-qwen3-whisper"):
+        from src.transcription.local_hybrid import LocalHybridProcessor
+        logger.info("本地 ASR 后端: Hybrid (短句 Qwen3 / 长句 Whisper)")
+        return LocalHybridProcessor()
+    logger.info("本地 ASR 后端: Whisper (CoreML/pywhispercpp)")
+    return LocalWhisperProcessor()
 from src.transcription.doubao_streaming import DoubaoStreamingProcessor
+from src.transcription.ollama_polish import OllamaPolisher
+from src.utils.freeze_watchdog import FreezeWatchdog
 from src.ui.status_bar import StatusBarController
 from src.ui.floating_preview import FloatingPreviewWindow
+from src.ui.listening_indicator import ListeningIndicator
 
 # 版本信息
 __version__ = "3.3.0"
 __author__ = "Mor-Li"
 __description__ = "Enhanced Voice Transcription Tool with OpenAI GPT-4o Transcribe"
+
+
+# ── 状态提示音（macOS 系统音，afplay 异步播放，不阻塞主流程）────────────────
+# 提示音可用环境变量覆盖（macOS 系统音名，见 /System/Library/Sounds）
+_SOUND_START = os.getenv("SOUND_START", "Submarine")
+_SOUND_STOP = os.getenv("SOUND_STOP", "Submarine")
+_SOUND_DONE = os.getenv("SOUND_DONE", "Glass")
+_SOUND_ERROR = os.getenv("SOUND_ERROR", "Basso")
+_SOUND_WARNING = os.getenv("SOUND_WARNING", "Funk")
+# 开始提示音延迟（毫秒）：仅蓝牙麦克风时等待，让 HFP 切换完成；其它麦克风不延迟
+_SOUND_START_DELAY_MS = int(os.getenv("SOUND_START_DELAY_MS", "300"))
+# 底部居中的听写指示器浮窗（呼吸光环/旋转弧）；SHOW_INDICATOR=false 关闭
+_SHOW_INDICATOR = os.getenv("SHOW_INDICATOR", "true").lower() == "true"
+# 指示器风格：ring（呼吸光环，默认）| capsule（胶囊条）
+_INDICATOR_STYLE = os.getenv("INDICATOR_STYLE", "ring").lower()
+# 转录后本地 LLM 精炼（Ollama）：POLISH_ENABLED=true 开启；默认关
+_POLISH_ENABLED = os.getenv("POLISH_ENABLED", "false").lower() == "true"
+# 卡死诊断看门狗：卡在忙碌态超阈值时 dump 全线程栈；WATCHDOG_ENABLED=false 关闭
+_WATCHDOG_ENABLED = os.getenv("WATCHDOG_ENABLED", "true").lower() == "true"
+_SOUND_FOR_STATE = {
+    InputState.RECORDING: _SOUND_START,            # 开始录音
+    InputState.RECORDING_TRANSLATE: _SOUND_START,
+    InputState.RECORDING_KIMI: _SOUND_START,
+    InputState.DOUBAO_STREAMING: _SOUND_START,
+    InputState.PROCESSING: _SOUND_STOP,            # 停止录音、开始转录
+    InputState.PROCESSING_KIMI: _SOUND_STOP,
+    InputState.TRANSLATING: _SOUND_STOP,
+    InputState.ERROR: _SOUND_ERROR,                # 出错
+    InputState.WARNING: _SOUND_WARNING,            # 警告（如录音过短）
+}
+
+
+# 提示音播放：用 afplay 子进程（不受主线程 UI/Qt 卡顿影响），播放前先终止上一个
+_SOUND_LOCK = threading.Lock()
+_CURRENT_AFPLAY = None
+
+
+def _play_sound(name: str) -> None:
+    """播放 macOS 系统提示音。
+
+    为什么用 afplay 子进程（而不是进程内 NSSound）：
+      NSSound 在主 run loop 上播；而状态变化同时会在主线程上创建/切换
+      指示器图层（Core Animation），两者抢主线程 → 偶发卡顿（~1/5 概率）。
+      afplay 是独立进程，完全不受影响。
+
+    为什么先终止上一个：
+      停录音放 Submarine(1.5s)，转录只花 0.6s 就接 Glass → 两个声音会叠在一起。
+    """
+    global _CURRENT_AFPLAY
+    if not name:
+        return          # SOUND_xxx 置空 → 不响
+    path = f"/System/Library/Sounds/{name}.aiff"
+    with _SOUND_LOCK:
+        if _CURRENT_AFPLAY is not None:
+            try:
+                _CURRENT_AFPLAY.terminate()
+            except Exception:
+                pass
+            _CURRENT_AFPLAY = None
+        try:
+            _CURRENT_AFPLAY = subprocess.Popen(
+                ["afplay", path],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+        except Exception:
+            pass
+
+
+def _make_indicator():
+    """根据 SHOW_INDICATOR / INDICATOR_STYLE 选择听写指示器实现（ring|capsule）。"""
+    if not _SHOW_INDICATOR:
+        return None
+    try:
+        if _INDICATOR_STYLE == "wave":
+            from src.ui.wave_indicator import WaveIndicator
+            return WaveIndicator()
+        if _INDICATOR_STYLE == "capsule":
+            from src.ui.capsule_indicator import CapsuleIndicator
+            return CapsuleIndicator()
+        return ListeningIndicator()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(f"指示器创建失败 (style={_INDICATOR_STYLE}): {exc}")
+        return None
 
 
 @dataclass
@@ -37,6 +142,9 @@ class TranscriptionJob:
     archive_path: Optional[str] = None
     retries_left: int = 0
     attempt: int = 1
+    # 原始 PCM 数据（跳过 WAV 编解码，提速 ~0.3s）
+    audio_pcm: object = None
+    audio_sr: Optional[int] = None
 
 
 def check_microphone_permissions():
@@ -64,6 +172,23 @@ class VoiceAssistant:
 
         self.status_controller = StatusBarController()
         self.floating_preview = FloatingPreviewWindow()
+        self.listening_indicator = _make_indicator()
+        self.polisher = OllamaPolisher(
+            os.getenv("OLLAMA_URL", "http://localhost:11434"),
+            os.getenv("POLISH_MODEL", "glm-4.7-flash"),
+            mode=os.getenv("POLISH_MODE", "light"),
+            timeout=float(os.getenv("POLISH_TIMEOUT", "20")),
+        ) if _POLISH_ENABLED else None
+        self.watchdog = FreezeWatchdog(
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs", "freeze_diagnostics.log"),
+            processing_secs=float(os.getenv("WATCHDOG_PROCESSING_SECONDS", "45")),
+            recording_secs=float(os.getenv("WATCHDOG_RECORDING_SECONDS", "180")),
+        ) if _WATCHDOG_ENABLED else None
+        if self.watchdog is not None:
+            self.watchdog.start()
+        # 实时音量喂给指示器（目前只有 wave 风格用到 set_level）
+        if self.listening_indicator is not None and hasattr(self.listening_indicator, "set_level"):
+            self.audio_recorder.level_callback = self.listening_indicator.set_level
         self.max_auto_retries = int(os.getenv("AUTO_RETRY_LIMIT", "5"))
 
         # 转录服务配置: "doubao" (默认，流式) 或 "openai" (批量)
@@ -80,6 +205,12 @@ class VoiceAssistant:
             ctrl_f_start = self.start_doubao_streaming
             ctrl_f_stop = self.stop_doubao_streaming
             logger.info("Ctrl+F 使用豆包流式识别")
+        elif self.transcription_service == "local":
+            # 本地模式：**即使 local_processor 未就绪也绑定到本地**，
+            # 这样 Ctrl+F 永远可以作为「重试初始化 / 重新加载模型」的入口。
+            ctrl_f_start = self.start_local_recording
+            ctrl_f_stop = self.stop_local_recording
+            logger.info("Ctrl+F 使用本地 whisper.cpp 转录")
         else:
             ctrl_f_start = self.start_openai_recording
             ctrl_f_stop = self.stop_openai_recording
@@ -156,8 +287,79 @@ class VoiceAssistant:
             self.keyboard_manager.reset_state()
 
     def _on_state_change(self, new_state: InputState):
+        prev_state = self._current_state
         self._current_state = new_state
         self._notify_status()
+        self._play_state_sound(prev_state, new_state)
+        self._update_indicator(prev_state, new_state)
+        if self.watchdog is not None:
+            self.watchdog.note_state(new_state)
+
+    def _update_indicator(self, prev_state: InputState, new_state: InputState):
+        """底部听写指示器：录音→呼吸光环，转录中→旋转弧，空闲/错误→隐藏。"""
+        if self.listening_indicator is None:
+            return
+        recording = (
+            InputState.RECORDING,
+            InputState.RECORDING_TRANSLATE,
+            InputState.RECORDING_KIMI,
+            InputState.DOUBAO_STREAMING,
+        )
+        processing = (
+            InputState.PROCESSING,
+            InputState.PROCESSING_KIMI,
+            InputState.TRANSLATING,
+        )
+        if new_state in recording:
+            self.listening_indicator.show_recording()
+        elif new_state in processing:
+            self.listening_indicator.show_processing()
+        elif new_state == InputState.IDLE and prev_state in processing:
+            # 转录成功并已粘贴：播放"完成"扩散淡出动画
+            self.listening_indicator.complete()
+        else:
+            self.listening_indicator.hide()
+
+    def _start_sound_delay_ms(self) -> int:
+        """蓝牙麦克风延迟提示音（等 HFP 切换）；内置/外置麦克风不延迟。"""
+        try:
+            if self.audio_recorder.is_bluetooth_input():
+                return max(0, _SOUND_START_DELAY_MS)
+        except Exception:
+            pass
+        return 0
+
+    def _play_state_sound(self, prev_state: InputState, new_state: InputState):
+        """根据状态变化播放提示音：开始 / 处理中 / 完成 / 错误。"""
+        processing = (
+            InputState.PROCESSING,
+            InputState.PROCESSING_KIMI,
+            InputState.TRANSLATING,
+        )
+        # 处理中 -> 空闲：转录成功并已粘贴 → 成功音
+        if new_state == InputState.IDLE and prev_state in processing:
+            _play_sound(_SOUND_DONE)
+            return
+        sound = _SOUND_FOR_STATE.get(new_state)
+        if not sound:
+            return
+
+        # 录音开始那一刻，蓝牙耳机会从 A2DP 切到 HFP（窄带）——
+        # CoreAudio 路由重建期间放音会被切碎/发噪。稍等一会儿再放。
+        recording = (
+            InputState.RECORDING,
+            InputState.RECORDING_TRANSLATE,
+            InputState.RECORDING_KIMI,
+            InputState.DOUBAO_STREAMING,
+        )
+        if new_state in recording:
+            delay_ms = self._start_sound_delay_ms()
+            if delay_ms > 0:
+                c = threading.Timer(delay_ms / 1000.0, lambda s=sound: _play_sound(s))
+                c.daemon = True
+                c.start()
+                return
+        _play_sound(sound)
 
     def _notify_status(self):
         queue_length = self.job_queue.qsize()
@@ -181,6 +383,12 @@ class VoiceAssistant:
             except Exception:
                 pass
 
+    def _extract_pcm(self, audio_buffer):
+        """从 audio_buffer 提取原始 PCM 数据（如果有）"""
+        pcm = getattr(audio_buffer, '_pcm', None)
+        sr = getattr(audio_buffer, '_sr', None)
+        return pcm, sr
+
     def _queue_job(
         self,
         audio_bytes: bytes,
@@ -190,6 +398,8 @@ class VoiceAssistant:
         archive_path: Optional[str] = None,
         max_retries: int = 0,
         attempt: int = 1,
+        audio_pcm: object = None,
+        audio_sr: Optional[int] = None,
     ) -> None:
         job = TranscriptionJob(
             audio_bytes=audio_bytes,
@@ -198,6 +408,8 @@ class VoiceAssistant:
             archive_path=archive_path,
             retries_left=max(0, max_retries),
             attempt=attempt,
+            audio_pcm=audio_pcm,
+            audio_sr=audio_sr,
         )
         self.job_queue.put(job)
         retry_tag = f" [重试 第{attempt}次]" if attempt > 1 else ""
@@ -233,12 +445,19 @@ class VoiceAssistant:
                     archive_path=job.archive_path,
                 )
             elif job.processor == "local":
-                processor_result = self.local_processor.process_audio(
-                    buffer,
-                    mode=job.mode,
-                    prompt="",
-                    archive_path=job.archive_path,
-                )
+                # 如果有原始 PCM 数据，跳过 WAV 编解码
+                if job.audio_pcm is not None and job.audio_sr is not None:
+                    processor_result = self.local_processor.process_audio_pcm(
+                        job.audio_pcm, job.audio_sr,
+                        mode=job.mode,
+                    )
+                else:
+                    processor_result = self.local_processor.process_audio(
+                        buffer,
+                        mode=job.mode,
+                        prompt="",
+                        archive_path=job.archive_path,
+                    )
             else:
                 raise ValueError(f"未知的处理器: {job.processor}")
         except Exception as exc:  # noqa: BLE001
@@ -261,6 +480,10 @@ class VoiceAssistant:
             logger.error(f"{job.processor} 转录失败: {error}")
             self._handle_transcription_failure(job, str(error))
             return
+
+        # 转录后本地 LLM 精炼（可选；内部已兜底，失败原样返回，绝不卡听写）
+        if self.polisher is not None and text:
+            text = self.polisher.polish(text)
 
         service, model = self._get_job_cache_metadata(job)
         self._save_transcription_cache(
@@ -355,6 +578,7 @@ class VoiceAssistant:
             self.keyboard_manager.reset_state()
             return
 
+        pcm, pcm_sr = self._extract_pcm(audio)
         audio_bytes = self._buffer_to_bytes(audio)
         if not audio_bytes:
             logger.error("没有录音数据，状态将重置")
@@ -367,15 +591,66 @@ class VoiceAssistant:
             "openai",
             archive_path=archive_path,
             max_retries=self.max_auto_retries,
+            audio_pcm=pcm,
+            audio_sr=pcm_sr,
+        )
+
+    def _local_model_hint(self) -> str:
+        """模型未就绪时的用户指引"""
+        err = getattr(self.local_processor, "_last_load_error", "") or "未知原因"
+        model_path = getattr(self.local_processor, "model_path", "(未配置)")
+        return (
+            f"本地模型未就绪: {err}\n"
+            f"→ 模型路径: {model_path}\n"
+            "→ 请确认外置卷已挂载、模型文件存在；就绪后再按 Ctrl+F 重试（无需重启服务）"
         )
 
     def start_local_recording(self):
         """开始录音（本地 Whisper 模式 - Ctrl+I）"""
+        # 模型未就绪（开机模型加载失败）→ 每次按快捷键都重试一次加载
         if self.local_processor is None:
-            logger.warning("本地 Whisper 不可用，请使用 Ctrl+F (OpenAI) 模式")
-            self.status_controller.show_error("Local Whisper 不可用")
-            return
-        self.audio_recorder.start_recording()
+            if not self._retry_init_local_processor():
+                hint = self._local_model_hint()
+                logger.error("❌ 无法录音。\n" + hint)
+                self.status_controller.show_error("模型未就绪（Ctrl+F 重试）")
+                return
+        else:
+            # 模型加载失败但对象存在 → 补加载
+            ensure = getattr(self.local_processor, "ensure_model", None)
+            if callable(ensure) and not ensure():
+                hint = self._local_model_hint()
+                logger.error("❌ 无法录音。\n" + hint)
+                self.status_controller.show_error("模型未就绪（Ctrl+F 重试）")
+                return
+
+        # 录音：失败时会带着诊断指引抛出（已在 recorder 里发通知+写日志）
+        try:
+            self.audio_recorder.start_recording()
+        except Exception as exc:  # noqa: BLE001
+            hint = str(exc) or self.audio_recorder.last_input_hint
+            first_line = hint.splitlines()[0] if hint else "录音启动失败"
+            self.status_controller.show_error(first_line[:40] + "（Ctrl+F 重试）")
+            logger.error("录音未启动，请按上方指引处理后重按 Ctrl+F")
+            # 把键盘状态复位，避免停在「录音中」假状态（下一次 Ctrl+F 仍可重试）
+            try:
+                self.keyboard_manager.reset_state()
+            except Exception:
+                pass
+    def _retry_init_local_processor(self) -> bool:
+        """重新创建 LocalWhisperProcessor（针对开机时模型/外置卷未就绪的情况）"""
+        try:
+            logger.info("重试初始化本地 Whisper 处理器 ...")
+            proc = make_local_processor()
+            if not getattr(proc, "_model_ready", True):
+                logger.warning(f"本地 Whisper 模型仍未就绪: {getattr(proc, '_last_load_error', '')}")
+                return False
+            self.local_processor = proc
+            logger.info("✅ 本地 Whisper 处理器已就绪")
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.error(f"本地 Whisper 处理器初始化失败: {exc}")
+            return False
+
 
     def stop_local_recording(self):
         """停止录音并处理（本地 Whisper 模式 - Ctrl+I）"""
@@ -387,6 +662,7 @@ class VoiceAssistant:
             self.keyboard_manager.reset_state()
             return
 
+        pcm, pcm_sr = self._extract_pcm(audio)
         audio_bytes = self._buffer_to_bytes(audio)
         if not audio_bytes:
             logger.error("没有录音数据，状态将重置")
@@ -394,7 +670,8 @@ class VoiceAssistant:
             return
 
         archive_path = self._archive_audio_bytes(audio_bytes)
-        self._queue_job(audio_bytes, "local", archive_path=archive_path)
+        self._queue_job(audio_bytes, "local", archive_path=archive_path,
+                        audio_pcm=pcm, audio_sr=pcm_sr)
 
     def start_translation_recording(self):
         """开始录音（翻译模式）"""
@@ -408,6 +685,7 @@ class VoiceAssistant:
             self.keyboard_manager.reset_state()
             return
 
+        pcm, pcm_sr = self._extract_pcm(audio)
         audio_bytes = self._buffer_to_bytes(audio)
         if not audio_bytes:
             logger.error("没有录音数据，状态将重置")
@@ -421,6 +699,8 @@ class VoiceAssistant:
             mode="translations",
             archive_path=archive_path,
             max_retries=self.max_auto_retries,
+            audio_pcm=pcm,
+            audio_sr=pcm_sr,
         )
 
     def start_doubao_streaming(self):
@@ -556,7 +836,7 @@ def main():
     elif service_platform == "siliconflow":
         audio_processor = SenseVoiceSmallProcessor()
     elif service_platform == "local":
-        audio_processor = LocalWhisperProcessor()
+        audio_processor = make_local_processor()
     else:
         raise ValueError(f"无效的服务平台: {service_platform}, 支持的平台: openai&local (推荐), openai, groq, siliconflow, local")
     
@@ -568,12 +848,13 @@ def main():
         os.environ["SERVICE_PLATFORM"] = "openai"
         openai_processor = WhisperProcessor()
 
-        # 创建本地 Whisper 处理器（可选，如果不可用则跳过）
+        # 创建本地 ASR 处理器（可选，如果不可用则跳过）
         os.environ["SERVICE_PLATFORM"] = "local"
         try:
-            local_processor = LocalWhisperProcessor()
-        except FileNotFoundError as e:
-            logger.warning(f"本地 Whisper 不可用，将禁用本地转录功能: {e}")
+            local_processor = make_local_processor()
+        except Exception as e:  # noqa: BLE001
+            # 不再因为模型/卷未就绪而整个服务崩掉，Ctrl+F 可重试
+            logger.warning(f"本地 Whisper 不可用，后续可按 Ctrl+F 重试: {e}")
             local_processor = None
 
         # 创建豆包流式处理器（可选，如果 API Key 未配置则跳过）

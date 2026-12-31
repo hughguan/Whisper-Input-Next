@@ -1,6 +1,8 @@
 import os
 import json
 import shutil
+import threading
+import time
 from datetime import datetime
 from typing import Optional
 
@@ -12,6 +14,11 @@ class AudioArchiveManager:
         self.archive_dir = archive_dir
         self.audio_dir = os.path.join(self.archive_dir, "audio")
         self.ensure_directory()
+        # 自动清理：删除超过保留时长的归档（启动时清一次 + 定期后台线程）
+        self.retention_hours = float(os.getenv("AUDIO_ARCHIVE_RETENTION_HOURS", "24"))
+        self.cleanup_interval_hours = float(os.getenv("AUDIO_ARCHIVE_CLEANUP_INTERVAL_HOURS", "6"))
+        self.cleanup()
+        self._start_periodic_cleanup()
 
     def ensure_directory(self) -> None:
         if not os.path.exists(self.archive_dir):
@@ -129,3 +136,47 @@ class AudioArchiveManager:
             "timestamp": datetime.now().isoformat(),
         }
         self.save_transcription_cache(cache)
+
+    def cleanup(self, retention_hours: Optional[float] = None) -> None:
+        """删除超过保留时长的归档 WAV，并同步清理 cache.json（retention_hours<0 表示不清理）。"""
+        if retention_hours is None:
+            retention_hours = getattr(self, "retention_hours", 24.0)
+        if retention_hours < 0 or not os.path.isdir(self.audio_dir):
+            return
+        cutoff = time.time() - retention_hours * 3600
+        deleted = 0
+        for name in os.listdir(self.audio_dir):
+            if not name.endswith(".wav"):
+                continue
+            path = os.path.join(self.audio_dir, name)
+            try:
+                if os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+                    deleted += 1
+            except OSError:
+                pass
+        if deleted:
+            try:
+                existing = {n for n in os.listdir(self.audio_dir) if n.endswith(".wav")}
+                cache = self.load_transcription_cache()
+                pruned = {k: v for k, v in cache.items() if k in existing}
+                if len(pruned) != len(cache):
+                    self.save_transcription_cache(pruned)
+            except Exception:  # noqa: BLE001
+                pass
+            logger.info(f"音频归档清理：删除 {deleted} 个过期录音（保留 {retention_hours:g}h）")
+
+    def _start_periodic_cleanup(self) -> None:
+        interval = getattr(self, "cleanup_interval_hours", 6.0)
+        if interval <= 0:
+            return
+
+        def _loop() -> None:
+            while True:
+                time.sleep(interval * 3600)
+                try:
+                    self.cleanup()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug(f"定期清理异常: {exc}")
+
+        threading.Thread(target=_loop, name="archive-cleanup", daemon=True).start()
